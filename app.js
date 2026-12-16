@@ -392,10 +392,10 @@ function getPipelineStage(o) {
     
     if (status.includes('CANCELED') || status.includes('CANCELLED')) {
         return 'canceled';
+    } else if (o.returned || status.includes('RTO DELIVERED') || status.includes('RETURNED')) {
+        return 'returned';
     } else if (status.includes('RTO') || status.includes('DENIED') || status.includes('REACHED BACK') || status.includes('DISPOSED') || status === 'LOST') {
         return 'denied';
-    } else if (o.returned) {
-        return 'returned';
     } else if (status === 'DELIVERED' || status === 'SELF FULFILED' || status === 'FULFILLED') {
         return 'delivered';
     } else if (status.includes('TRANSIT') || status.includes('PICKED UP') || status.includes('DELIVERY') || status.includes('HUB') || status.includes('SHIPPED') || status.includes('UNDELIVERED')) {
@@ -903,7 +903,7 @@ function renderPaymentModeBreakdown() {
     setTxt('payment-cod-canceled', codCounts.canceled);
     setTxt('payment-cod-canceled-pct', `${codNormalizedStagePcts[6]}%`);
     
-    const codDenialRate = getPct(codCounts.denied, codTotal);
+    const codDenialRate = getPct(codCounts.denied + codCounts.returned, codTotal);
     setTxt('payment-cod-progress-text', `${codDenialRate}%`);
     setWidth('payment-cod-progress-bar', parseFloat(codDenialRate));
     
@@ -926,7 +926,7 @@ function renderPaymentModeBreakdown() {
     setTxt('payment-prepaid-canceled', prepaidCounts.canceled);
     setTxt('payment-prepaid-canceled-pct', `${prepaidNormalizedStagePcts[6]}%`);
     
-    const prepaidReturnRate = getPct(prepaidCounts.returned, prepaidTotal);
+    const prepaidReturnRate = getPct(prepaidCounts.denied + prepaidCounts.returned, prepaidTotal);
     setTxt('payment-prepaid-progress-text', `${prepaidReturnRate}%`);
     setWidth('payment-prepaid-progress-bar', parseFloat(prepaidReturnRate));
 }

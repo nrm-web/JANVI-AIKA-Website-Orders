@@ -938,23 +938,25 @@ def process_and_create_excel():
         })
     df_monthly_summary = pd.DataFrame(monthly_data)
     
-    # Canceled Orders (6 orders = ₹22,582.00)
-    canceled_df = df_consolidated[df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False)]
+    # Canceled Orders
+    canceled_mask = df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False)
+    canceled_df = df_consolidated[canceled_mask]
     canceled_count = len(canceled_df)
     canceled_amount = canceled_df["Total Price"].sum()
     
-    # Denied / Failed Orders (RTO Delivered, RTO NDR/In Transit/Initiated, Disposed Off, Lost)
-    denied_mask = (df_consolidated["Fulfillment Status"].str.upper().str.contains("RTO|DENIED|REACHED BACK|DISPOSED|LOST", na=False)) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
-    denied_df = df_consolidated[denied_mask]
-    denied_count = len(denied_df)
-    denied_amount = denied_df["Total Price"].sum()
-    
-    # Returned Orders (Customer Returned / Refunded excluding Denied/RTO and Canceled)
+    # Returned Orders (RTO Delivered parcels returned to seller + post-delivery customer returns, excluding Canceled)
     returned_bool = df_consolidated["Returned (True/False)"].astype(str).str.upper().str.strip() == "TRUE"
-    returned_mask = returned_bool & (~denied_mask) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
+    rto_deliv_mask = df_consolidated["Fulfillment Status"].str.upper().str.contains("RTO DELIVERED|RETURNED", na=False)
+    returned_mask = (returned_bool | rto_deliv_mask) & (~canceled_mask)
     returned_df = df_consolidated[returned_mask]
     returned_count = len(returned_df)
     returned_amount = float(returned_df["Total Price"].sum()) if returned_count > 0 else 0.0
+
+    # Denied / Failed Orders (RTO NDR / In Transit / Initiated, Disposed Off, Lost — excluding Returned & Canceled)
+    denied_mask = (df_consolidated["Fulfillment Status"].str.upper().str.contains("RTO|DENIED|REACHED BACK|DISPOSED|LOST", na=False)) & (~returned_mask) & (~canceled_mask)
+    denied_df = df_consolidated[denied_mask]
+    denied_count = len(denied_df)
+    denied_amount = denied_df["Total Price"].sum()
         
     # Net Revenue (Total Revenue - Denied - Returned - Canceled)
     net_revenue_val = total_revenue - denied_amount - returned_amount - canceled_amount
