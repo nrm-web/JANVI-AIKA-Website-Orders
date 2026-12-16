@@ -25,7 +25,7 @@ def generate_4see_magic_excel():
         returned = df_in['Returned (True/False)'].astype(str).str.upper().str.strip() == 'TRUE'
         stages = pd.Series('unfulfilled', index=df_in.index)
         is_cancel = status.str.contains("CANCELED|CANCELLED", na=False)
-        is_denied = (~is_cancel) & status.str.contains("RTO|DENIED|REACHED BACK|SELLER_CITY", na=False)
+        is_denied = (~is_cancel) & status.str.contains("RTO|DENIED|REACHED BACK|SELLER_CITY|DISPOSED|LOST", na=False)
         is_ret = (~is_cancel) & (~is_denied) & returned
         is_deliv = (~is_cancel) & (~is_denied) & (~is_ret) & status.isin(["DELIVERED", "SELF FULFILED", "FULFILLED"])
         is_transit = (~is_cancel) & (~is_denied) & (~is_ret) & (~is_deliv) & status.str.contains("TRANSIT|PICKED UP|DELIVERY|HUB|SHIPPED|UNDELIVERED", na=False)

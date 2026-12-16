@@ -392,7 +392,7 @@ function getPipelineStage(o) {
     
     if (status.includes('CANCELED') || status.includes('CANCELLED')) {
         return 'canceled';
-    } else if (status.includes('RTO') || status.includes('DENIED') || status.includes('REACHED BACK')) {
+    } else if (status.includes('RTO') || status.includes('DENIED') || status.includes('REACHED BACK') || status.includes('DISPOSED') || status === 'LOST') {
         return 'denied';
     } else if (o.returned) {
         return 'returned';
@@ -444,7 +444,7 @@ function parseData() {
         let fulfillmentStatus = 'fulfilled';
         if (logisticsStatus.includes('CANCELED') || logisticsStatus.includes('CANCELLED')) {
             fulfillmentStatus = 'canceled';
-        } else if (logisticsStatus === 'NEW ORDER' || logisticsStatus === 'UNFULFILLED' || logisticsStatus === '' || logisticsStatus === 'LOST') {
+        } else if (logisticsStatus === 'NEW ORDER' || logisticsStatus === 'UNFULFILLED' || logisticsStatus === '') {
             fulfillmentStatus = 'unfulfilled';
         }
         
@@ -1655,7 +1655,7 @@ function renderTable() {
         
         let logClass = 'info';
         if ((o.logisticsStatus === 'DELIVERED' || o.logisticsStatus === 'SELF FULFILED' || o.logisticsStatus === 'FULFILLED') && !o.returned) logClass = 'success';
-        if (o.logisticsStatus.includes('CANCEL') || o.logisticsStatus === 'LOST') logClass = 'danger';
+        if (o.logisticsStatus.includes('CANCEL') || o.logisticsStatus === 'LOST' || o.logisticsStatus.includes('DISPOSED')) logClass = 'danger';
         if (o.logisticsStatus.includes('RTO') || o.logisticsStatus.includes('UNDELIVERED') || o.returned) logClass = 'warning';
         
         // Feedback status pill

@@ -37,6 +37,32 @@ def process_and_create_excel():
     s = s[(s['order_id_clean'] != -1) & (~s['order_id_clean'].isin(test_order_ids))]
     sr = sr[(sr['order_id_clean'] != -1) & (~sr['order_id_clean'].isin(test_order_ids))]
     # Keep unfiltered copy (excluding test orders) so historical orders always sync latest Shiprocket statuses (incl. CANCELED)
+    # Prioritize active/delivered shipment rows over cloned CANCELED or stale NEW ORDER rows per order_id_clean
+    def sr_status_priority(val):
+        s = str(val).upper().strip() if pd.notna(val) else ''
+        if s in ('DELIVERED', 'SELF FULFILED', 'FULFILLED'):
+            return 1
+        if 'RTO DELIVERED' in s:
+            return 2
+        if 'CANCEL' in s:
+            return 9
+        if 'NEW ORDER' in s or s == '':
+            return 5
+        if 'PICKUP' in s or 'READY TO SHIP' in s:
+            return 4
+        return 3
+
+    def is_cod_denial_case(sr_stat, ndr_low, is_ret):
+        if sr_stat in ('DELIVERED', 'SELF FULFILED', 'FULFILLED') and not is_ret:
+            return False
+        if is_ret:
+            return True
+        if any(k in sr_stat for k in ('CANCELED', 'CANCELLED', 'RTO', 'DISPOSED', 'LOST', 'DENIED', 'REACHED BACK')):
+            return True
+        return any(k in ndr_low for k in ('refused', 'rejected', 'cancelled', 'canceled', 'paymentnotready', 'not ready'))
+
+    sr['_sr_prio'] = sr['Status'].apply(sr_status_priority)
+    sr = sr.sort_values(by=['order_id_clean', '_sr_prio'], ascending=[True, True])
     sr_full_raw = sr.copy()
 
     # Exclude phantom canceled checkouts with 0 price or missing product in Shiprocket for new-order creation
@@ -72,7 +98,8 @@ def process_and_create_excel():
         'Lineitem sku': lambda x: ', '.join(x.dropna().astype(str))
     }).reset_index()
     
-    # Group Shiprocket orders
+    # Group Shiprocket orders (preferring delivered/active shipment over duplicate -C canceled clones)
+    sr = sr.sort_values(by=['order_id_clean', '_sr_prio'], ascending=[True, True])
     sr_grouped = sr.groupby('order_id_clean').agg({
         'Order ID': 'first',
         'Channel Created At': 'min', # Preserve original purchase date even if cloned/re-shipped later as -C
@@ -268,11 +295,8 @@ def process_and_create_excel():
                 returned = True
             
         # 8. COD Denial
-        cod_denied = "No"
         ndr_reason = str(row['Latest NDR Reason']).lower() if pd.notna(row['Latest NDR Reason']) else ""
-        if is_cod:
-            if returned or 'CANCELED' in sr_status or 'refused' in ndr_reason or 'cancelled' in ndr_reason:
-                cod_denied = "Yes"
+        cod_denied = "Yes" if (is_cod and is_cod_denial_case(sr_status, ndr_reason, returned)) else "No"
                 
         # 9. Address (City & PIN - Shopify only)
         city = str(row['Shipping City']) if pd.notna(row['Shipping City']) else "Unknown"
@@ -499,7 +523,7 @@ def process_and_create_excel():
                         df_hist_unique.at[h_idx, 'Fulfillment Status'] = sr_stat
                         is_ret = ('RTO DELIVERED' in sr_stat or 'RETURNED' in sr_stat) or (str(h_row.get('Returned (True/False)', '')).lower() == 'true')
                         df_hist_unique.at[h_idx, 'Returned (True/False)'] = bool(is_ret)
-                        if is_hist_cod and (is_ret or 'refused' in ndr_low or 'cancelled' in ndr_low):
+                        if is_hist_cod and is_cod_denial_case(sr_stat, ndr_low, is_ret):
                             df_hist_unique.at[h_idx, 'COD Denies (Yes/No)'] = 'Yes'
                         if sr_stat == 'DELIVERED':
                             df_hist_unique.at[h_idx, 'Feedback Link Sent (Yes/No)'] = 'Yes'
@@ -919,8 +943,8 @@ def process_and_create_excel():
     canceled_count = len(canceled_df)
     canceled_amount = canceled_df["Total Price"].sum()
     
-    # Denied Orders (15 RTO Delivered, RTO In Transit, & Reached Back Seller City orders)
-    denied_mask = (df_consolidated["Fulfillment Status"].str.upper().str.contains("RTO|DENIED|REACHED BACK", na=False)) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
+    # Denied / Failed Orders (RTO Delivered, RTO NDR/In Transit/Initiated, Disposed Off, Lost)
+    denied_mask = (df_consolidated["Fulfillment Status"].str.upper().str.contains("RTO|DENIED|REACHED BACK|DISPOSED|LOST", na=False)) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
     denied_df = df_consolidated[denied_mask]
     denied_count = len(denied_df)
     denied_amount = denied_df["Total Price"].sum()
@@ -956,7 +980,7 @@ def process_and_create_excel():
     
     # Active Shipping Pipeline Calculations for Row 4 KPIs
     in_transit_statuses = ['IN TRANSIT', 'IN TRANSIT-EN-ROUTE', 'SHIPPED', 'PICKED UP', 'REACHED DESTINATION HUB', 'OUT FOR DELIVERY', 'UNDELIVERED-1ST ATTEMPT', 'UNDELIVERED-2ND ATTEMPT', 'UNDELIVERED-3RD ATTEMPT', 'IN TRANSIT-AT DESTINATION HUB']
-    pickup_statuses = ['PICKUP SCHEDULED']
+    pickup_statuses = ['PICKUP SCHEDULED', 'OUT FOR PICKUP', 'READY TO SHIP']
     unfulfilled_statuses = ['NEW ORDER', 'UNFULFILLED']
     
     in_transit_df = df_consolidated[df_consolidated["Fulfillment Status"].str.upper().str.strip().isin(in_transit_statuses)]
