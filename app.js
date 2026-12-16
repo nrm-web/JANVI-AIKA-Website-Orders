@@ -394,7 +394,7 @@ function getPipelineStage(o) {
         return 'canceled';
     } else if (status.includes('RTO') || status.includes('DENIED') || status.includes('REACHED BACK')) {
         return 'denied';
-    } else if (o.returned && (status === 'DELIVERED' || status === 'SELF FULFILED' || status === 'FULFILLED' || status === 'NEW ORDER')) {
+    } else if (o.returned) {
         return 'returned';
     } else if (status === 'DELIVERED' || status === 'SELF FULFILED' || status === 'FULFILLED') {
         return 'delivered';
@@ -442,7 +442,9 @@ function parseData() {
         // Infer Shopify fulfillment status
         const logisticsStatus = String(row[13] || 'NEW ORDER').toUpperCase().trim();
         let fulfillmentStatus = 'fulfilled';
-        if (logisticsStatus === 'NEW ORDER' || logisticsStatus === 'UNFULFILLED' || logisticsStatus === '') {
+        if (logisticsStatus.includes('CANCELED') || logisticsStatus.includes('CANCELLED')) {
+            fulfillmentStatus = 'canceled';
+        } else if (logisticsStatus === 'NEW ORDER' || logisticsStatus === 'UNFULFILLED' || logisticsStatus === '' || logisticsStatus === 'LOST') {
             fulfillmentStatus = 'unfulfilled';
         }
         
@@ -598,28 +600,19 @@ function formatNormalizedPercentages(numbers, decimals = 1) {
 
 // Render KPIs and visual metrics
 function renderDashboard() {
-    // 1. Calculate general stats
-    const canceledList = state.monthFilteredOrders.filter(o => {
-        const s = (o.logisticsStatus || '').toUpperCase().trim();
-        return s.includes('CANCELED') || s.includes('CANCELLED');
-    });
+    // 1. Calculate general stats using the unified pipeline classifier so KPI cards, pipeline, and Excel match 1:1
+    const canceledList = state.monthFilteredOrders.filter(o => getPipelineStage(o) === 'canceled');
     const canceledCount = canceledList.length;
     const totalCanceledAmount = canceledList.reduce((sum, o) => sum + o.totalPrice, 0);
 
     const totalOrders = state.monthFilteredOrders.length;
     const totalRevenue = state.monthFilteredOrders.reduce((sum, o) => sum + o.totalPrice, 0);
     
-    const returnedList = state.monthFilteredOrders.filter(o => {
-        const s = (o.logisticsStatus || '').toUpperCase().trim();
-        const isDelivered = s === 'DELIVERED' || s === 'SELF FULFILED';
-        return o.returned && isDelivered && !s.includes('RTO') && !s.includes('CANCELED') && !s.includes('CANCELLED');
-    });
+    const returnedList = state.monthFilteredOrders.filter(o => getPipelineStage(o) === 'returned');
     const returnCount = returnedList.length;
     const totalRefunded = returnedList.reduce((sum, o) => sum + o.totalPrice, 0);
 
-    const successfulList = state.monthFilteredOrders.filter(o => {
-        return getPipelineStage(o) === 'delivered';
-    });
+    const successfulList = state.monthFilteredOrders.filter(o => getPipelineStage(o) === 'delivered');
     const successfulCount = successfulList.length;
     const successfulRevenue = successfulList.reduce((sum, o) => sum + o.totalPrice, 0);
     const successfulRate = totalOrders > 0 ? (successfulCount / totalOrders) * 100 : 0;
@@ -627,10 +620,7 @@ function renderDashboard() {
     const returnRate = successfulCount > 0 ? (returnCount / successfulCount) * 100 : (totalOrders > 0 ? (returnCount / totalOrders) * 100 : 0);
 
     const codOrders = state.monthFilteredOrders.filter(o => (o.paymentMethod || '').toUpperCase().includes('COD'));
-    const deniedList = state.monthFilteredOrders.filter(o => {
-        const s = (o.logisticsStatus || '').toUpperCase().trim();
-        return (s.includes('RTO') || s.includes('DENIED') || s.includes('REACHED BACK')) && !s.includes('CANCELED') && !s.includes('CANCELLED');
-    });
+    const deniedList = state.monthFilteredOrders.filter(o => getPipelineStage(o) === 'denied');
     const allDenials = deniedList.length;
     const totalDeniedAmount = deniedList.reduce((sum, o) => sum + o.totalPrice, 0);
     const denialRate = codOrders.length > 0 ? (allDenials / codOrders.length) * 100 : 0;
@@ -1370,14 +1360,14 @@ function renderCharts() {
     // --- Chart 3: Shiprocket Logistics Status Donut ---
     const deliveryCounts = { delivered: 0, transit: 0, rto: 0, canceled: 0 };
     state.monthFilteredOrders.forEach(o => {
-        const s = o.logisticsStatus.toLowerCase();
-        if (s === 'delivered') {
+        const stage = getPipelineStage(o);
+        if (stage === 'delivered') {
             deliveryCounts.delivered++;
-        } else if (['rto initiated', 'rto in transit', 'rto delivered', 'returned'].includes(s)) {
+        } else if (stage === 'denied' || stage === 'returned') {
             deliveryCounts.rto++;
-        } else if (s === 'canceled') {
+        } else if (stage === 'canceled') {
             deliveryCounts.canceled++;
-        } else if (s && s !== 'unfulfilled') {
+        } else if (stage === 'transit' || stage === 'pickup') {
             deliveryCounts.transit++;
         }
     });
@@ -1386,7 +1376,7 @@ function renderCharts() {
     state.charts.delivery = new Chart(ctxDelivery, {
         type: 'doughnut',
         data: {
-            labels: ['Delivered', 'In Transit', 'RTO', 'Canceled'],
+            labels: ['Delivered', 'In Transit', 'RTO / Returned', 'Canceled'],
             datasets: [{
                 data: [deliveryCounts.delivered, deliveryCounts.transit, deliveryCounts.rto, deliveryCounts.canceled],
                 backgroundColor: ['#10b981', '#3b82f6', '#f97316', '#ef4444'],
@@ -1403,7 +1393,7 @@ function renderCharts() {
             cutout: '65%'
         }
     });
-    renderDonutLegend('deliveryChartLegend', ['Delivered','In Transit','RTO','Canceled'], ['#10b981','#3b82f6','#f97316','#ef4444']);
+    renderDonutLegend('deliveryChartLegend', ['Delivered','In Transit','RTO / Returned','Canceled'], ['#10b981','#3b82f6','#f97316','#ef4444']);
 
     // --- Chart 4: Daily Sales & Volume Trend (Selected Period) ---
     const dailyData = {};
@@ -1664,9 +1654,9 @@ function renderTable() {
         const fulClass = o.fulfillmentStatus.toLowerCase() === 'fulfilled' ? 'success' : 'danger';
         
         let logClass = 'info';
-        if (o.logisticsStatus === 'DELIVERED' || o.logisticsStatus === 'SELF FULFILED' || o.logisticsStatus === 'FULFILLED') logClass = 'success';
-        if (o.logisticsStatus === 'CANCELED' || o.logisticsStatus === 'CANCELLED') logClass = 'danger';
-        if (o.logisticsStatus.includes('RTO')) logClass = 'warning';
+        if ((o.logisticsStatus === 'DELIVERED' || o.logisticsStatus === 'SELF FULFILED' || o.logisticsStatus === 'FULFILLED') && !o.returned) logClass = 'success';
+        if (o.logisticsStatus.includes('CANCEL') || o.logisticsStatus === 'LOST') logClass = 'danger';
+        if (o.logisticsStatus.includes('RTO') || o.logisticsStatus.includes('UNDELIVERED') || o.returned) logClass = 'warning';
         
         // Feedback status pill
         let feedbackHTML = '';

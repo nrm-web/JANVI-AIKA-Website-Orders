@@ -19,25 +19,47 @@ def generate_4see_magic_excel():
     df_master = df_master[df_master['Order No'].astype(str).str.startswith('#')].copy()
     print(f"Loaded {len(df_master)} actual master orders starting with '#' from {master_file}.")
     
+    # Unified mutually-exclusive pipeline stage classifier matching generate_sheet.py and app.js
+    def classify_stage(df_in):
+        status = df_in['Fulfillment Status'].astype(str).str.upper().str.strip()
+        returned = df_in['Returned (True/False)'].astype(str).str.upper().str.strip() == 'TRUE'
+        stages = pd.Series('unfulfilled', index=df_in.index)
+        is_cancel = status.str.contains("CANCELED|CANCELLED", na=False)
+        is_denied = (~is_cancel) & status.str.contains("RTO|DENIED|REACHED BACK|SELLER_CITY", na=False)
+        is_ret = (~is_cancel) & (~is_denied) & returned
+        is_deliv = (~is_cancel) & (~is_denied) & (~is_ret) & status.isin(["DELIVERED", "SELF FULFILED", "FULFILLED"])
+        is_transit = (~is_cancel) & (~is_denied) & (~is_ret) & (~is_deliv) & status.str.contains("TRANSIT|PICKED UP|DELIVERY|HUB|SHIPPED|UNDELIVERED", na=False)
+        is_pickup = (~is_cancel) & (~is_denied) & (~is_ret) & (~is_deliv) & (~is_transit) & status.str.contains("PICKUP|READY TO SHIP", na=False) & (~status.str.contains("EXCEPTION", na=False))
+        stages[is_pickup] = 'pickup'
+        stages[is_transit] = 'transit'
+        stages[is_deliv] = 'delivered'
+        stages[is_ret] = 'returned'
+        stages[is_denied] = 'denied'
+        stages[is_cancel] = 'canceled'
+        return stages
+
+    df_master['_stage'] = classify_stage(df_master)
+
     # ----------------------------------------------------
     # CALCULATE EXACT 1:1 METRICS FROM MASTER SHEET
     # ----------------------------------------------------
     total_orders = len(df_master)
     total_revenue = float(df_master['Total Price'].sum())
     
-    canceled_df = df_master[df_master['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False)]
+    canceled_df = df_master[df_master['_stage'] == 'canceled']
     canceled_count = len(canceled_df)
     canceled_val = float(canceled_df['Total Price'].sum())
     
-    denied_df = df_master[((df_master['Fulfillment Status'].astype(str).str.upper().str.contains("RTO|DENIED|REACHED BACK|SELLER_CITY", na=False)) | (df_master['COD Denies (Yes/No)'] == "Yes")) & (~df_master['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False))]
+    denied_df = df_master[df_master['_stage'] == 'denied']
     denied_count = len(denied_df)
     denied_val = float(denied_df['Total Price'].sum())
+    cod_total_count = int((df_master['COD (Yes/No)'] == "Yes").sum())
     
-    returned_df = df_master[(df_master['Returned (True/False)'] == True) & (~df_master['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED|RTO|DENIED", na=False))]
+    returned_df = df_master[df_master['_stage'] == 'returned']
     returned_count = len(returned_df)
     returned_val = float(returned_df['Total Price'].sum())
     
-    successful_df = df_master[df_master['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"]) & (df_master['Returned (True/False)'] == False) & (df_master['COD Denies (Yes/No)'] == "No") & (~df_master['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False))]
+    successful_df = df_master[df_master['_stage'] == 'delivered']
     successful_count = len(successful_df)
     successful_val = float(successful_df['Total Price'].sum())
     
@@ -47,28 +69,21 @@ def generate_4see_magic_excel():
     aov_val = net_revenue_val / successful_count if successful_count > 0 else 0.0
     
     # COD vs Prepaid Breakdown
-    cod_delivered = df_master[(df_master['COD (Yes/No)'] == "Yes") & df_master['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"]) & (df_master['Returned (True/False)'] == False) & (df_master['COD Denies (Yes/No)'] == "No")]
+    cod_delivered = successful_df[successful_df['COD (Yes/No)'] == "Yes"]
     cod_net_revenue = float(cod_delivered['Total Price'].sum())
     cod_delivered_count = len(cod_delivered)
     cod_aov = cod_net_revenue / cod_delivered_count if cod_delivered_count > 0 else 0.0
     
-    prepaid_delivered = df_master[(df_master['Prepaid (Yes/No)'] == "Yes") & df_master['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"]) & (df_master['Returned (True/False)'] == False)]
+    prepaid_delivered = successful_df[successful_df['Prepaid (Yes/No)'] == "Yes"]
     prepaid_net_revenue = float(prepaid_delivered['Total Price'].sum())
     prepaid_delivered_count = len(prepaid_delivered)
     prepaid_aov = prepaid_net_revenue / prepaid_delivered_count if prepaid_delivered_count > 0 else 0.0
     
-    # Active Pipeline Breakdown (Exact 31 orders total: 22 In Transit, 6 Unfulfilled, 3 Pickup Scheduled)
-    active_pipeline_mask = (
-        (~df_master['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"])) &
-        (~df_master['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED|RTO|DENIED|REACHED BACK", na=False)) &
-        (df_master['COD Denies (Yes/No)'] != "Yes") &
-        (df_master['Returned (True/False)'] != True)
-    )
-    df_active_pipe = df_master[active_pipeline_mask].copy()
-
-    pickup_df = df_active_pipe[df_active_pipe['Fulfillment Status'].astype(str).str.upper().str.contains("PICKUP", na=False)]
-    unfulfilled_df = df_active_pipe[df_active_pipe['Fulfillment Status'].astype(str).str.upper().str.contains("NEW ORDER|UNFULFILLED", na=False)]
-    in_transit_df = df_active_pipe[(~df_active_pipe['Fulfillment Status'].astype(str).str.upper().str.contains("PICKUP|NEW ORDER|UNFULFILLED", na=False))]
+    # Active Pipeline Breakdown (Transit + Pickup + Unfulfilled, excluding Delivered/Denied/Returned/Canceled)
+    df_active_pipe = df_master[df_master['_stage'].isin(['transit', 'pickup', 'unfulfilled'])].copy()
+    pickup_df = df_active_pipe[df_active_pipe['_stage'] == 'pickup']
+    unfulfilled_df = df_active_pipe[df_active_pipe['_stage'] == 'unfulfilled']
+    in_transit_df = df_active_pipe[df_active_pipe['_stage'] == 'transit']
 
     in_progress_count = len(df_active_pipe)
     in_progress_val = float(df_active_pipe['Total Price'].sum())
@@ -155,7 +170,7 @@ def generate_4see_magic_excel():
         {"Card_ID": "CARD-08", "Card_Title": f"Avg Prepaid Order Value: ₹{prepaid_aov:,.2f} — Prepaid net / {prepaid_delivered_count} successful", "Primary_Value": prepaid_aov, "Display_Value": f"~ ₹{prepaid_aov:,.2f}", "Subtext_Line_1": f"Prepaid net revenue / {prepaid_delivered_count} successful", "Subtext_Line_2": f"Average value of {prepaid_delivered_count} delivered Prepaid orders", "Full_Card_Text": f"Avg Prepaid Order Value: ~ ₹{prepaid_aov:,.2f} | Subtext: Prepaid net revenue / {prepaid_delivered_count} successful"},
         
         {"Card_ID": "CARD-09", "Card_Title": f"Successful Orders: {successful_count} — {successful_count} delivered of {total_orders} total orders", "Primary_Value": successful_count, "Display_Value": f"{successful_count}", "Subtext_Line_1": f"{successful_count} delivered of {total_orders} total orders", "Subtext_Line_2": f"Revenue ₹{successful_val:,.2f} | Rate {(successful_count/total_orders)*100:.1f}%", "Full_Card_Text": f"Successful Orders: {successful_count} | Revenue: ₹{successful_val:,.2f} | Rate: {(successful_count/total_orders)*100:.1f}%"},
-        {"Card_ID": "CARD-10", "Card_Title": f"Denied Orders (Doorstep RTO): {denied_count} — {denied_count} refused of 76 COD orders", "Primary_Value": denied_count, "Display_Value": f"{denied_count}", "Subtext_Line_1": f"{denied_count} denied of {total_orders} total orders", "Subtext_Line_2": f"Amount ₹{denied_val:,.2f} | Rate {(denied_count/total_orders)*100:.1f}%", "Full_Card_Text": f"Denied Orders: {denied_count} | Amount: ₹{denied_val:,.2f} | Rate: {(denied_count/total_orders)*100:.1f}%"},
+        {"Card_ID": "CARD-10", "Card_Title": f"Denied Orders (Doorstep RTO): {denied_count} — {denied_count} refused of {cod_total_count} COD orders", "Primary_Value": denied_count, "Display_Value": f"{denied_count}", "Subtext_Line_1": f"{denied_count} denied of {total_orders} total orders", "Subtext_Line_2": f"Amount ₹{denied_val:,.2f} | Rate {(denied_count/total_orders)*100:.1f}%", "Full_Card_Text": f"Denied Orders: {denied_count} | Amount: ₹{denied_val:,.2f} | Rate: {(denied_count/total_orders)*100:.1f}%"},
         {"Card_ID": "CARD-11", "Card_Title": f"Returned Orders: {returned_count} — {returned_count} customer returns of {successful_count} delivered", "Primary_Value": returned_count, "Display_Value": f"{returned_count}", "Subtext_Line_1": f"{returned_count} customer post-delivery returns", "Subtext_Line_2": f"Refunded ₹{returned_val:,.2f} | Rate {(returned_count/successful_count)*100:.1f}%", "Full_Card_Text": f"Returned Orders: {returned_count} | Refunded: ₹{returned_val:,.2f} | Rate: {(returned_count/successful_count)*100:.1f}%"},
         {"Card_ID": "CARD-12", "Card_Title": f"Canceled Orders: {canceled_count} — {canceled_count} canceled of {total_orders} total orders", "Primary_Value": canceled_count, "Display_Value": f"{canceled_count}", "Subtext_Line_1": f"{canceled_count} canceled of {total_orders} total orders", "Subtext_Line_2": f"Amount ₹{canceled_val:,.2f} | Rate {(canceled_count/total_orders)*100:.1f}%", "Full_Card_Text": f"Canceled Orders: {canceled_count} | Amount: ₹{canceled_val:,.2f} | Rate: {(canceled_count/total_orders)*100:.1f}%"},
         
@@ -195,7 +210,7 @@ def generate_4see_magic_excel():
     # 3. Master Order Lifecycle Breakdown Sheet
     df_lifecycle = pd.DataFrame([
         {"Lifecycle_Stage": "Successful Orders", "Primary_Display": f"{successful_count} delivered of {total_orders} total orders", "Order_Count": successful_count, "Total_Amount_INR": successful_val, "Stage_Rate_Pct": successful_count/total_orders if total_orders > 0 else 0.0, "Subtext": f"{successful_count} delivered of {total_orders} total orders", "Description": "Delivered & self fulfilled", "Status_Color": "Green"},
-        {"Lifecycle_Stage": "Doorstep RTO Denied", "Primary_Display": f"{denied_count} refused of 76 COD orders", "Order_Count": denied_count, "Total_Amount_INR": denied_val, "Stage_Rate_Pct": denied_count/total_orders if total_orders > 0 else 0.0, "Subtext": f"{denied_count} doorstep delivery refusals (out of 76 COD orders)", "Description": "Doorstep delivery denials", "Status_Color": "Red"},
+        {"Lifecycle_Stage": "Doorstep RTO Denied", "Primary_Display": f"{denied_count} refused of {cod_total_count} COD orders", "Order_Count": denied_count, "Total_Amount_INR": denied_val, "Stage_Rate_Pct": denied_count/total_orders if total_orders > 0 else 0.0, "Subtext": f"{denied_count} doorstep delivery refusals (out of {cod_total_count} COD orders)", "Description": "Doorstep delivery denials", "Status_Color": "Red"},
         {"Lifecycle_Stage": "Post-Delivery Customer Returns", "Primary_Display": f"{returned_count} customer returns of {successful_count} delivered", "Order_Count": returned_count, "Total_Amount_INR": returned_val, "Stage_Rate_Pct": returned_count/successful_count if successful_count > 0 else 0.0, "Subtext": f"{returned_count} customer post-delivery returns (out of {successful_count} delivered)", "Description": "Delivered then sent back", "Status_Color": "Orange"},
         {"Lifecycle_Stage": "Canceled Orders", "Primary_Display": f"{canceled_count} canceled of {total_orders} total orders", "Order_Count": canceled_count, "Total_Amount_INR": canceled_val, "Stage_Rate_Pct": canceled_count/total_orders if total_orders > 0 else 0.0, "Subtext": f"{canceled_count} canceled of {total_orders} total orders", "Description": "Order not accepted", "Status_Color": "Orange"}
     ])
@@ -224,12 +239,12 @@ def generate_4see_magic_excel():
         cnt = len(cat_df)
         share = rev / total_revenue if total_revenue > 0 else 0.0
         
-        deliv = len(cat_df[cat_df['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"]) & (cat_df['Returned (True/False)'] == False) & (cat_df['COD Denies (Yes/No)'] == "No") & (~cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False))])
-        trans = len(cat_df[cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("TRANSIT|SHIPPED|HUB|OUT FOR DELIVERY|UNDELIVERED", na=False) & (~cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED|RTO|DENIED|REACHED BACK", na=False)) & (cat_df['COD Denies (Yes/No)'] == "No") & (cat_df['Returned (True/False)'] == False)])
-        unful = len(cat_df[cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("NEW ORDER|UNFULFILLED", na=False) & (~cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False))])
-        deni = len(cat_df[((cat_df['COD Denies (Yes/No)'] == "Yes") | (cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("DENIED|RTO|REACHED BACK", na=False))) & (~cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False))])
-        retu = len(cat_df[cat_df['Returned (True/False)'] == True])
-        canc = len(cat_df[cat_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False)])
+        deliv = int((cat_df['_stage'] == 'delivered').sum())
+        trans = int((cat_df['_stage'] == 'transit').sum())
+        unful = int((cat_df['_stage'] == 'unfulfilled').sum())
+        deni = int((cat_df['_stage'] == 'denied').sum())
+        retu = int((cat_df['_stage'] == 'returned').sum())
+        canc = int((cat_df['_stage'] == 'canceled').sum())
         
         cat_rows.append({
             "Category_Name": cat,
@@ -255,13 +270,13 @@ def generate_4see_magic_excel():
         if cnt == 0:
             continue
         rev = float(pm_df['Total Price'].sum())
-        deliv = len(pm_df[pm_df['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"])])
-        trans = len(pm_df[pm_df['Fulfillment Status'].astype(str).str.upper().str.contains("TRANSIT|SHIPPED", na=False)])
-        pick = len(pm_df[pm_df['Fulfillment Status'].astype(str).str.upper().str.contains("PICKUP", na=False)])
-        unful = len(pm_df[pm_df['Fulfillment Status'].astype(str).str.upper().str.contains("NEW ORDER|UNFULFILLED", na=False)])
-        deni = len(pm_df[(pm_df['COD Denies (Yes/No)'] == "Yes") | (pm_df['Fulfillment Status'].astype(str).str.upper().str.contains("DENIED|RTO", na=False))])
-        retu = len(pm_df[pm_df['Returned (True/False)'] == True])
-        canc = len(pm_df[pm_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False)])
+        deliv = int((pm_df['_stage'] == 'delivered').sum())
+        trans = int((pm_df['_stage'] == 'transit').sum())
+        pick = int((pm_df['_stage'] == 'pickup').sum())
+        unful = int((pm_df['_stage'] == 'unfulfilled').sum())
+        deni = int((pm_df['_stage'] == 'denied').sum())
+        retu = int((pm_df['_stage'] == 'returned').sum())
+        canc = int((pm_df['_stage'] == 'canceled').sum())
         
         pay_rows.append({
             "Payment_Mode": mode,
@@ -290,17 +305,17 @@ def generate_4see_magic_excel():
             "Month_Year": month,
             "Total_Orders": len(m_df),
             "Gross_Revenue_INR": float(m_df['Total Price'].sum()),
-            "Delivered_Orders": len(m_df[m_df['Fulfillment Status'].astype(str).str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED", "FULFILLED"])]),
-            "Denied_Orders": len(m_df[(m_df['COD Denies (Yes/No)'] == "Yes") | (m_df['Fulfillment Status'].astype(str).str.upper().str.contains("DENIED|RTO", na=False))]),
-            "Returned_Orders": len(m_df[m_df['Returned (True/False)'] == True]),
-            "Canceled_Orders": len(m_df[m_df['Fulfillment Status'].astype(str).str.upper().str.contains("CANCELED|CANCELLED", na=False)])
+            "Delivered_Orders": int((m_df['_stage'] == 'delivered').sum()),
+            "Denied_Orders": int((m_df['_stage'] == 'denied').sum()),
+            "Returned_Orders": int((m_df['_stage'] == 'returned').sum()),
+            "Canceled_Orders": int((m_df['_stage'] == 'canceled').sum())
         })
     df_monthly = pd.DataFrame(monthly_rows)
     ws7 = wb.create_sheet("07_Monthly_Sales_Trends")
     write_df_clean(ws7, df_monthly)
 
     # 8. Master Orders Dataset Sheet
-    df_master_clean = df_master.drop(columns=['Date_Obj', 'Month_Year'])
+    df_master_clean = df_master.drop(columns=['_stage', 'Date_Obj', 'Month_Year'])
     ws8 = wb.create_sheet("Master_Orders_Dataset")
     write_df_clean(ws8, df_master_clean)
 

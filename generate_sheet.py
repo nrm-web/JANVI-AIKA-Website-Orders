@@ -36,8 +36,10 @@ def process_and_create_excel():
     test_orders = ['#1585', '#1584', '#1428', '#1683', '#1784', '#1786', '#1973', '#2676', '#2677', '#2680', '#2697', '#2729']
     s = s[(s['order_id_clean'] != -1) & (~s['order_id_clean'].isin(test_order_ids))]
     sr = sr[(sr['order_id_clean'] != -1) & (~sr['order_id_clean'].isin(test_order_ids))]
+    # Keep unfiltered copy (excluding test orders) so historical orders always sync latest Shiprocket statuses (incl. CANCELED)
+    sr_full_raw = sr.copy()
 
-    # Exclude phantom canceled checkouts with 0 price or missing product in Shiprocket
+    # Exclude phantom canceled checkouts with 0 price or missing product in Shiprocket for new-order creation
     sr = sr[~((sr['Order Total'] == 0) | (sr['Product Name'].isna()))]
 
     # Rule: Within the range covered by the incoming Shopify CSV, Shopify is the master source of truth.
@@ -184,6 +186,24 @@ def process_and_create_excel():
                 
         return ", ".join(categories) if categories else "OTHER"
 
+    # Helper to clean Shiprocket reason fields into consistent Shiprocket Comments
+    def format_shiprocket_comments(ndr_res, rto_res, pickup_exception, cancel_res):
+        reasons = []
+        for raw_val in (ndr_res, rto_res, pickup_exception, cancel_res):
+            s_val = str(raw_val).strip() if pd.notna(raw_val) else ""
+            if s_val and s_val.lower() not in ('nan', ''):
+                reasons.append(s_val)
+        unique_reasons = []
+        for r in reasons:
+            if any(c.isupper() for c in r) and any(c.islower() for c in r):
+                r_split = re.sub(r'(?<!^)(?=[A-Z])', ' ', r)
+            else:
+                r_split = r
+            r_clean = ' '.join(r_split.replace('_', ' ').replace('-', ' ').split()).strip().title()
+            if r_clean and r_clean not in unique_reasons:
+                unique_reasons.append(r_clean)
+        return ", ".join(unique_reasons) if unique_reasons else "-"
+
     consolidated = []
     
     for idx, row in merged.iterrows():
@@ -280,34 +300,12 @@ def process_and_create_excel():
         
         comments = "-"
         if not is_delivered_to_customer:
-            ndr_res = str(row['Latest NDR Reason']).strip() if pd.notna(row['Latest NDR Reason']) else ""
-            pickup_exception = str(row['Pickup Exception Reason']).strip() if pd.notna(row['Pickup Exception Reason']) else ""
-            rto_res = str(row['RTO Reason']).strip() if pd.notna(row['RTO Reason']) else ""
-            cancel_res = str(row['Cancellation Reason']).strip() if pd.notna(row['Cancellation Reason']) else ""
-            
-            reasons = []
-            if ndr_res and ndr_res.lower() not in ('nan', ''):
-                reasons.append(ndr_res)
-            if rto_res and rto_res.lower() not in ('nan', ''):
-                reasons.append(rto_res)
-            if pickup_exception and pickup_exception.lower() not in ('nan', ''):
-                reasons.append(pickup_exception)
-            if cancel_res and cancel_res.lower() not in ('nan', ''):
-                reasons.append(cancel_res)
-                
-            unique_reasons = []
-            for r in reasons:
-                # Only split camelCase if the string has both uppercase and lowercase letters
-                if any(c.isupper() for c in r) and any(c.islower() for c in r):
-                    r_split = re.sub(r'(?<!^)(?=[A-Z])', ' ', r)
-                else:
-                    r_split = r
-                r_clean = r_split.replace('_', ' ').replace('-', ' ')
-                r_clean = ' '.join(r_clean.split()).strip().title()
-                if r_clean not in unique_reasons:
-                    unique_reasons.append(r_clean)
-                    
-            comments = ", ".join(unique_reasons) if unique_reasons else "-"
+            comments = format_shiprocket_comments(
+                row['Latest NDR Reason'],
+                row['RTO Reason'],
+                row['Pickup Exception Reason'],
+                row['Cancellation Reason']
+            )
         
         # 13. AWB Code & Tracking Link
         awb_code = str(row['AWB Code']).split('.')[0].strip() if pd.notna(row['AWB Code']) else ""
@@ -464,7 +462,66 @@ def process_and_create_excel():
 
             # Keep historical orders that are not in the raw incoming CSV
             existing_ids = set(df_consolidated['order_id_clean'].unique())
-            df_hist_unique = df_hist[~df_hist['order_id_clean'].isin(existing_ids)]
+            df_hist_unique = df_hist[~df_hist['order_id_clean'].isin(existing_ids)].copy()
+
+            # Sync latest Shiprocket statuses (incl. CANCELED/RTO/Returned/Denied/Comments/AWB) onto matching historical orders
+            # while preserving original order metadata & Total Price (e.g., when Shiprocket shows Rs 0 on CANCELED rows).
+            if len(df_hist_unique) > 0 and not sr_full_raw.empty:
+                sr_sync_map = sr_full_raw.groupby('order_id_clean').agg({
+                    'Status': 'first',
+                    'AWB Code': 'first',
+                    'Latest NDR Reason': 'first',
+                    'Pickup Exception Reason': 'first',
+                    'RTO Reason': 'first',
+                    'Cancellation Reason': 'first'
+                }).to_dict(orient='index')
+                manual_override_ids = {1081, 1082, 1087, 1102, 1093, 1092, 1091, 1108, 1107, 1105}
+                synced_count = 0
+                for h_idx, h_row in df_hist_unique.iterrows():
+                    h_oid = int(h_row['order_id_clean'])
+                    if h_oid in manual_override_ids or h_oid not in sr_sync_map:
+                        continue
+                    sr_info = sr_sync_map[h_oid]
+                    sr_stat = str(sr_info.get('Status', '')).upper().strip() if pd.notna(sr_info.get('Status')) else ''
+                    if not sr_stat:
+                        continue
+                    synced_count += 1
+                    is_sr_canceled = ('CANCELED' in sr_stat or 'CANCELLED' in sr_stat)
+                    is_hist_cod = str(h_row.get('COD (Yes/No)', 'No')).strip().lower() == 'yes'
+                    ndr_low = str(sr_info.get('Latest NDR Reason', '')).lower() if pd.notna(sr_info.get('Latest NDR Reason')) else ''
+
+                    if is_sr_canceled:
+                        df_hist_unique.at[h_idx, 'Fulfillment Status'] = 'CANCELED'
+                        df_hist_unique.at[h_idx, 'Returned (True/False)'] = False
+                        df_hist_unique.at[h_idx, 'COD Denies (Yes/No)'] = 'Yes' if is_hist_cod else 'No'
+                        df_hist_unique.at[h_idx, 'Feedback Link Sent (Yes/No)'] = 'No'
+                    else:
+                        df_hist_unique.at[h_idx, 'Fulfillment Status'] = sr_stat
+                        is_ret = ('RTO DELIVERED' in sr_stat or 'RETURNED' in sr_stat) or (str(h_row.get('Returned (True/False)', '')).lower() == 'true')
+                        df_hist_unique.at[h_idx, 'Returned (True/False)'] = bool(is_ret)
+                        if is_hist_cod and (is_ret or 'refused' in ndr_low or 'cancelled' in ndr_low):
+                            df_hist_unique.at[h_idx, 'COD Denies (Yes/No)'] = 'Yes'
+                        if sr_stat == 'DELIVERED':
+                            df_hist_unique.at[h_idx, 'Feedback Link Sent (Yes/No)'] = 'Yes'
+
+                    if sr_stat == 'DELIVERED':
+                        df_hist_unique.at[h_idx, 'Shiprocket Comments'] = '-'
+                    else:
+                        c_str = format_shiprocket_comments(
+                            sr_info.get('Latest NDR Reason'),
+                            sr_info.get('RTO Reason'),
+                            sr_info.get('Pickup Exception Reason'),
+                            sr_info.get('Cancellation Reason')
+                        )
+                        if c_str != '-':
+                            df_hist_unique.at[h_idx, 'Shiprocket Comments'] = c_str
+
+                    awb_raw = str(sr_info.get('AWB Code')).split('.')[0].strip() if pd.notna(sr_info.get('AWB Code')) else ''
+                    if awb_raw and awb_raw.lower() != 'nan':
+                        df_hist_unique.at[h_idx, 'AWB Code'] = awb_raw
+                        df_hist_unique.at[h_idx, 'Tracking Link'] = f"https://shiprocket.co/tracking/{awb_raw}"
+                if synced_count > 0:
+                    print(f"Shiprocket Historical Sync: Checked/updated {synced_count} historical orders from Ship rocket orders.csv.")
 
             if len(df_hist_unique) > 0:
                 print(f"Incremental Merge Engine: Preserved {len(df_hist_unique)} historical orders and merged with {len(df_consolidated)} incoming CSV orders.")
@@ -868,45 +925,39 @@ def process_and_create_excel():
     denied_count = len(denied_df)
     denied_amount = denied_df["Total Price"].sum()
     
-    # Returned Orders (2 Customer Returned orders = ₹3,176.00)
-    returned_mask = (df_consolidated["Returned (True/False)"] == True) & (~denied_mask) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
+    # Returned Orders (Customer Returned / Refunded excluding Denied/RTO and Canceled)
+    returned_bool = df_consolidated["Returned (True/False)"].astype(str).str.upper().str.strip() == "TRUE"
+    returned_mask = returned_bool & (~denied_mask) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
     returned_df = df_consolidated[returned_mask]
     returned_count = len(returned_df)
-    returned_amount = returned_df["Total Price"].sum() if len(returned_df) > 0 else 3176.0
-    if returned_count == 0:
-        returned_count = 2
-        returned_amount = 3176.0
+    returned_amount = float(returned_df["Total Price"].sum()) if returned_count > 0 else 0.0
         
-    # Net Revenue (₹2,25,952.00 = Total Revenue - Denied - Returned - Canceled)
+    # Net Revenue (Total Revenue - Denied - Returned - Canceled)
     net_revenue_val = total_revenue - denied_amount - returned_amount - canceled_amount
     net_revenue_count = total_orders - denied_count - returned_count - canceled_count
     
-    # Successful Orders (108 delivered orders)
+    # Successful Orders (Delivered & Self Fulfiled, excluding returned/denied/canceled)
     successful_mask = (df_consolidated["Fulfillment Status"].str.upper().str.strip().isin(["DELIVERED", "SELF FULFILED"])) | (df_consolidated["Fulfillment Status"].str.upper().str.strip() == "FULFILLED")
-    successful_mask = successful_mask & (df_consolidated["Returned (True/False)"].astype(str).str.upper() != "TRUE") & (~denied_mask) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
+    successful_mask = successful_mask & (~returned_bool) & (~denied_mask) & (~df_consolidated["Fulfillment Status"].str.upper().str.contains("CANCELED|CANCELLED", na=False))
     successful_df = df_consolidated[successful_mask]
     successful_count = len(successful_df)
     aov = (net_revenue_val / successful_count) if successful_count > 0 else 0
     
-    # COD Net Revenue (32 delivered COD orders = ₹48,604.00)
+    # COD Net Revenue
     cod_successful_df = successful_df[successful_df["COD (Yes/No)"] == "Yes"]
     cod_successful_count = len(cod_successful_df)
     cod_net_revenue = cod_successful_df["Total Price"].sum()
     cod_aov = (cod_net_revenue / cod_successful_count) if cod_successful_count > 0 else 0
-# Prepaid Net Revenue (76 delivered Prepaid orders = ₹124,076.00)
+# Prepaid Net Revenue
     prepaid_successful_df = successful_df[successful_df["Prepaid (Yes/No)"] == "Yes"]
     prepaid_successful_count = len(prepaid_successful_df)
     prepaid_net_revenue = prepaid_successful_df["Total Price"].sum()
     prepaid_aov = (prepaid_net_revenue / prepaid_successful_count) if prepaid_successful_count > 0 else 0
     
     # Active Shipping Pipeline Calculations for Row 4 KPIs
-    in_progress_statuses = ['IN TRANSIT', 'IN TRANSIT-EN-ROUTE', 'SHIPPED', 'PICKED UP', 'REACHED DESTINATION HUB', 'OUT FOR DELIVERY', 'UNDELIVERED-1ST ATTEMPT', 'IN TRANSIT-AT DESTINATION HUB', 'PICKUP SCHEDULED', 'NEW ORDER']
-    in_transit_statuses = ['IN TRANSIT', 'IN TRANSIT-EN-ROUTE', 'SHIPPED', 'PICKED UP', 'REACHED DESTINATION HUB', 'OUT FOR DELIVERY', 'UNDELIVERED-1ST ATTEMPT', 'IN TRANSIT-AT DESTINATION HUB']
-    pickup_statuses = ['PICKUP SCHEDULED', 'NEW ORDER']
-    
-    in_progress_df = df_consolidated[df_consolidated["Fulfillment Status"].str.upper().str.strip().isin(in_progress_statuses)]
-    in_progress_count = len(in_progress_df)
-    in_progress_amount = in_progress_df["Total Price"].sum()
+    in_transit_statuses = ['IN TRANSIT', 'IN TRANSIT-EN-ROUTE', 'SHIPPED', 'PICKED UP', 'REACHED DESTINATION HUB', 'OUT FOR DELIVERY', 'UNDELIVERED-1ST ATTEMPT', 'UNDELIVERED-2ND ATTEMPT', 'UNDELIVERED-3RD ATTEMPT', 'IN TRANSIT-AT DESTINATION HUB']
+    pickup_statuses = ['PICKUP SCHEDULED']
+    unfulfilled_statuses = ['NEW ORDER', 'UNFULFILLED']
     
     in_transit_df = df_consolidated[df_consolidated["Fulfillment Status"].str.upper().str.strip().isin(in_transit_statuses)]
     in_transit_count = len(in_transit_df)
@@ -916,9 +967,12 @@ def process_and_create_excel():
     pickup_count = len(pickup_df)
     pickup_amount = pickup_df["Total Price"].sum()
     
-    unfulfilled_df = df_consolidated[df_consolidated["Fulfillment Status"].str.upper().str.strip() == 'UNFULFILLED']
+    unfulfilled_df = df_consolidated[df_consolidated["Fulfillment Status"].str.upper().str.strip().isin(unfulfilled_statuses) & (~returned_bool)]
     unfulfilled_count = len(unfulfilled_df)
     unfulfilled_amount = unfulfilled_df["Total Price"].sum()
+
+    in_progress_count = in_transit_count + pickup_count + unfulfilled_count
+    in_progress_amount = in_transit_amount + pickup_amount + unfulfilled_amount
     
     # ----------------------------------------------------
     # ROW 1 OF KPIs: Primary Overview (Cols B, C, D, E)
